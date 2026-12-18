@@ -13,7 +13,6 @@ import (
 	"testing"
 
 	mcrypto "megavolt/internal/crypto"
-	"megavolt/internal/proxy"
 )
 
 func TestGetFileInfoAndDownloadURL(t *testing.T) {
@@ -39,7 +38,7 @@ func TestGetFileInfoAndDownloadURL(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := NewClient(nil, proxy.ModeDirect)
+	c := NewClient()
 	c.BaseURL = srv.URL
 
 	meta, err := c.GetFileInfo(context.Background(), "FileID01", keyB64)
@@ -96,7 +95,7 @@ func TestGetFolderTreeYellowstone(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := NewClient(nil, proxy.ModeDirect)
+	c := NewClient()
 	c.BaseURL = srv.URL
 
 	entries, err := c.GetFolderTree(context.Background(), "FolderID", folderKeyB64, "")
@@ -123,7 +122,7 @@ func TestAntiBot402ReturnsErrorWithoutBypass(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := NewClient(nil, proxy.ModeDirect)
+	c := NewClient()
 	c.BaseURL = srv.URL
 
 	_, err := c.GetDownloadURL(context.Background(), "FileID01", "")
@@ -133,48 +132,29 @@ func TestAntiBot402ReturnsErrorWithoutBypass(t *testing.T) {
 	}
 }
 
-func TestOverQuotaMinus17RotatesToProxy(t *testing.T) {
-	var proxyHits atomic.Int32
+func TestOverQuotaMinus17And509ReturnQuotaError(t *testing.T) {
+	var return509 atomic.Bool
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Via-Proxy") == "1" {
-			_ = json.NewEncoder(w).Encode([]map[string]any{{"g": "http://gfs.example/ok"}})
+		if return509.Load() {
+			w.WriteHeader(509)
 			return
 		}
 		_, _ = io.WriteString(w, "-17")
 	}))
 	defer target.Close()
 
-	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		proxyHits.Add(1)
-		req, _ := http.NewRequestWithContext(r.Context(), r.Method, target.URL+r.URL.RequestURI(), r.Body)
-		req.Header = r.Header.Clone()
-		req.Header.Set("X-Via-Proxy", "1")
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			w.WriteHeader(http.StatusBadGateway)
-			return
-		}
-		defer resp.Body.Close()
-		w.WriteHeader(resp.StatusCode)
-		_, _ = io.Copy(w, resp.Body)
-	}))
-	defer proxySrv.Close()
-
-	pool, err := proxy.NewPool(context.Background(), proxy.PoolConfig{
-		InlineProxies: []string{strings.TrimPrefix(proxySrv.URL, "http://")},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	c := NewClient(pool, proxy.ModeSmart)
+	c := NewClient()
 	c.BaseURL = target.URL
 
-	dlURL, err := c.GetDownloadURL(context.Background(), "FileID01", "")
-	if err != nil {
-		t.Fatalf("expected proxy rotation to succeed, got %v", err)
+	_, err := c.GetDownloadURL(context.Background(), "FileID01", "")
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || !apiErr.IsOverQuota() {
+		t.Fatalf("expected IsOverQuota APIError on -17, got %v", err)
 	}
-	if dlURL != "http://gfs.example/ok" || proxyHits.Load() < 1 {
-		t.Fatalf("unexpected dlURL=%q proxyHits=%d", dlURL, proxyHits.Load())
+
+	return509.Store(true)
+	_, err = c.GetDownloadURL(context.Background(), "FileID01", "")
+	if !errors.As(err, &apiErr) || !apiErr.IsOverQuota() {
+		t.Fatalf("expected IsOverQuota APIError on HTTP 509, got %v", err)
 	}
 }

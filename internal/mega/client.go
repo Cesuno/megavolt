@@ -21,7 +21,6 @@ import (
 
 	mcrypto "megavolt/internal/crypto"
 	"megavolt/internal/links"
-	"megavolt/internal/proxy"
 )
 
 const (
@@ -76,27 +75,23 @@ type FolderEntry struct {
 	Key          string
 }
 
-// Client talks to MEGA's /cs JSON API with SmartProxy support on 509/-17.
+// Client talks to MEGA's /cs JSON API over direct connections.
 type Client struct {
 	BaseURL      string
 	AppKey       string
 	UserAgent    string
-	ProxyPool    *proxy.Pool
-	ProxyMode    proxy.Mode
 	DirectClient *http.Client
 	seqno        atomic.Uint64
 }
 
 // NewClient creates a MEGA API client with sensible defaults.
-func NewClient(pool *proxy.Pool, mode proxy.Mode) *Client {
+func NewClient() *Client {
 	var b [4]byte
 	_, _ = rand.Read(b[:])
 	c := &Client{
 		BaseURL:      DefaultAPIURL,
 		AppKey:       DefaultAppKey,
 		UserAgent:    DefaultUserAgent,
-		ProxyPool:    pool,
-		ProxyMode:    mode,
 		DirectClient: &http.Client{Timeout: 30 * time.Second},
 	}
 	c.seqno.Store(uint64(binary.BigEndian.Uint32(b[:])))
@@ -378,18 +373,7 @@ func (c *Client) rawRequest(ctx context.Context, payload any, extraQuery string)
 	}
 
 	const maxTransientRetries = 8
-	const maxProxyRetries = 20
-
-	var currentProxy *proxy.Entry
-	excluded := make(map[string]struct{})
-	proxyRetries := 0
 	transientRetries := 0
-
-	if c.ProxyMode == proxy.ModeForce && c.ProxyPool != nil {
-		if p, ok := c.ProxyPool.Pick(excluded); ok {
-			currentProxy = &p
-		}
-	}
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -398,14 +382,6 @@ func (c *Client) rawRequest(ctx context.Context, payload any, extraQuery string)
 
 		seq := c.seqno.Add(1)
 		reqURL := fmt.Sprintf("%s/cs?id=%d&ak=%s%s", baseURL, seq, url.QueryEscape(ak), extraQuery)
-
-		httpClient := c.DirectClient
-		if currentProxy != nil && c.ProxyPool != nil {
-			httpClient = &http.Client{
-				Transport: c.ProxyPool.TransportFor(*currentProxy),
-				Timeout:   30 * time.Second,
-			}
-		}
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(bodyBytes))
 		if err != nil {
@@ -417,22 +393,8 @@ func (c *Client) rawRequest(ctx context.Context, payload any, extraQuery string)
 			req.Header.Set("User-Agent", c.UserAgent)
 		}
 
-		start := time.Now()
-		resp, err := httpClient.Do(req)
+		resp, err := c.DirectClient.Do(req)
 		if err != nil {
-			if currentProxy != nil && c.ProxyPool != nil {
-				c.ProxyPool.ReportFailure(currentProxy.ID, err.Error(), true)
-				c.ProxyPool.EvictTransport(currentProxy.ID)
-				excluded[currentProxy.ID] = struct{}{}
-				currentProxy = nil
-				if proxyRetries < maxProxyRetries {
-					proxyRetries++
-					if p, ok := c.ProxyPool.Pick(excluded); ok {
-						currentProxy = &p
-						continue
-					}
-				}
-			}
 			if transientRetries >= maxTransientRetries {
 				return nil, fmt.Errorf("MEGA API request failed: %w", err)
 			}
@@ -454,35 +416,10 @@ func (c *Client) rawRequest(ctx context.Context, payload any, extraQuery string)
 		}
 
 		if resp.StatusCode == 509 {
-			if currentProxy != nil && c.ProxyPool != nil {
-				c.ProxyPool.ReportFailure(currentProxy.ID, "HTTP 509", true)
-				excluded[currentProxy.ID] = struct{}{}
-				currentProxy = nil
-			}
-			if c.ProxyPool != nil && c.ProxyMode != proxy.ModeDirect && proxyRetries < maxProxyRetries {
-				proxyRetries++
-				if p, ok := c.ProxyPool.Pick(excluded); ok {
-					currentProxy = &p
-					continue
-				}
-			}
 			return nil, &APIError{Code: -17, Message: "MEGA bandwidth quota exceeded (HTTP 509)"}
 		}
 
 		if resp.StatusCode == 500 || resp.StatusCode == 502 || resp.StatusCode == 503 || readErr != nil {
-			if currentProxy != nil && c.ProxyPool != nil {
-				c.ProxyPool.ReportFailure(currentProxy.ID, fmt.Sprintf("HTTP %d", resp.StatusCode), true)
-				c.ProxyPool.EvictTransport(currentProxy.ID)
-				excluded[currentProxy.ID] = struct{}{}
-				currentProxy = nil
-				if proxyRetries < maxProxyRetries {
-					proxyRetries++
-					if p, ok := c.ProxyPool.Pick(excluded); ok {
-						currentProxy = &p
-						continue
-					}
-				}
-			}
 			if transientRetries >= maxTransientRetries {
 				if readErr != nil {
 					return nil, readErr
@@ -522,24 +459,9 @@ func (c *Client) rawRequest(ctx context.Context, payload any, extraQuery string)
 					continue
 				}
 			}
-			if code == -17 && c.ProxyPool != nil && c.ProxyMode != proxy.ModeDirect && proxyRetries < maxProxyRetries {
-				if currentProxy != nil {
-					c.ProxyPool.ReportFailure(currentProxy.ID, "MEGA -17", true)
-					excluded[currentProxy.ID] = struct{}{}
-					currentProxy = nil
-				}
-				proxyRetries++
-				if p, ok := c.ProxyPool.Pick(excluded); ok {
-					currentProxy = &p
-					continue
-				}
-			}
 			return nil, &APIError{Code: code, Message: errorMessageForCode(code)}
 		}
 
-		if currentProxy != nil && c.ProxyPool != nil {
-			c.ProxyPool.ReportSuccess(currentProxy.ID, float64(time.Since(start).Milliseconds()))
-		}
 		return trimmed, nil
 	}
 }

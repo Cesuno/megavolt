@@ -18,19 +18,19 @@ import (
 	"time"
 
 	mcrypto "megavolt/internal/crypto"
-	"megavolt/internal/proxy"
 )
 
-// Config tunes chunked downloading, SmartProxy 509 bypass, and integrity verification.
+// ErrQuotaReached is returned when PauseOnQuota is enabled and MEGA responds with HTTP 509,
+// allowing the manager to notify the user and pause for a VPN switch.
+var ErrQuotaReached = errors.New("MEGA bandwidth quota reached")
+
+// Config tunes chunked downloading and integrity verification.
 type Config struct {
 	Workers         int
-	TurboWorkers    int
 	ChunkMiB        int
 	SpeedLimit      int64
-	ProxyPool       *proxy.Pool
-	ProxyMode       proxy.Mode
-	RecheckWindow   time.Duration
-	AutoResumeIP    bool
+	SharedLimiter   *Limiter
+	PauseOnQuota    bool
 	OnQuotaCmd      string
 	OnQuotaCooldown time.Duration
 	VerifyMAC       bool
@@ -51,8 +51,6 @@ type ProgressSnapshot struct {
 	SpeedBps           float64
 	ActiveWorkers      int
 	TotalWorkers       int
-	UsingProxy         bool
-	ProxyAvailCount    int
 	InQuotaWait        bool
 	QuotaWaitRemaining time.Duration
 	Stage              string // "downloading", "verifying", "done"
@@ -196,22 +194,14 @@ type coordinator struct {
 	bytesDone     atomic.Int64
 	activeWorkers atomic.Int32
 	totalWorkers  atomic.Int32
-	usingProxy    atomic.Bool
 	inQuotaWait   atomic.Int32
 	quotaRemSecs  atomic.Int64
-	last509Milli  atomic.Int64
 
 	wakeMu sync.Mutex
 	wakeCh chan struct{}
 
-	ipMu        sync.Mutex
-	ipAt509     string
-
 	quotaCmdMu   sync.Mutex
 	lastQuotaCmd time.Time
-
-	turboOnce sync.Once
-	spawnFn   func()
 
 	errOnce sync.Once
 	fatal   error
@@ -224,38 +214,11 @@ func (c *coordinator) setFatal(err error) {
 	})
 }
 
-func (c *coordinator) broadcastWake() {
-	c.wakeMu.Lock()
-	close(c.wakeCh)
-	c.wakeCh = make(chan struct{})
-	c.wakeMu.Unlock()
-}
-
 func (c *coordinator) wakeChan() <-chan struct{} {
 	c.wakeMu.Lock()
 	ch := c.wakeCh
 	c.wakeMu.Unlock()
 	return ch
-}
-
-func (c *coordinator) in509Window() bool {
-	ts := c.last509Milli.Load()
-	if ts <= 0 {
-		return false
-	}
-	win := c.cfg.RecheckWindow
-	if win <= 0 {
-		win = 30 * time.Minute
-	}
-	return time.Since(time.UnixMilli(ts)) < win
-}
-
-func (c *coordinator) stamp509() {
-	c.last509Milli.Store(time.Now().UnixMilli())
-}
-
-func (c *coordinator) clear509Window() {
-	c.last509Milli.Store(0)
 }
 
 func (c *coordinator) maybeRunQuotaCmd(ctx context.Context) {
@@ -295,27 +258,14 @@ func DownloadFile(
 	if cfg.Workers <= 0 {
 		cfg.Workers = 6
 	}
-	if cfg.TurboWorkers <= 0 {
-		cfg.TurboWorkers = 16
-	}
 	if cfg.ChunkMiB <= 0 {
 		cfg.ChunkMiB = 4
-	}
-	if cfg.RecheckWindow <= 0 {
-		cfg.RecheckWindow = 30 * time.Minute
 	}
 	if cfg.HTTPTimeout <= 0 {
 		cfg.HTTPTimeout = 60 * time.Second
 	}
 	if cfg.UserAgent == "" {
 		cfg.UserAgent = "megavolt/0.1"
-	}
-	if cfg.ProxyMode == "" {
-		if cfg.ProxyPool != nil && cfg.ProxyPool.Len() > 0 {
-			cfg.ProxyMode = proxy.ModeSmart
-		} else {
-			cfg.ProxyMode = proxy.ModeDirect
-		}
 	}
 
 	uk, err := mcrypto.UnwrapFileKey(fileKey)
@@ -394,6 +344,10 @@ func DownloadFile(
 	}
 
 	resumedBytes := state.CompletedBytes(chunks)
+	limiter := cfg.SharedLimiter
+	if limiter == nil {
+		limiter = NewLimiter(cfg.SpeedLimit)
+	}
 	coord := &coordinator{
 		cfg:    cfg,
 		uk:     uk,
@@ -405,7 +359,7 @@ func DownloadFile(
 		queue:    newChunkQueue(pending),
 		state:    state,
 		partFile: partFile,
-		limiter:  NewLimiter(cfg.SpeedLimit),
+		limiter:  limiter,
 		directHTTP: &http.Client{
 			Timeout: cfg.HTTPTimeout,
 			Transport: &http.Transport{
@@ -439,16 +393,6 @@ func DownloadFile(
 		}()
 	}
 
-	coord.spawnFn = func() {
-		if cfg.TurboWorkers <= cfg.Workers {
-			return
-		}
-		extra := cfg.TurboWorkers - cfg.Workers
-		for i := 0; i < extra; i++ {
-			startWorker()
-		}
-	}
-
 	// Progress reporter goroutine.
 	progDone := make(chan struct{})
 	if cfg.OnProgress != nil {
@@ -473,10 +417,6 @@ func DownloadFile(
 					lastBytes = cur
 					lastTime = now
 				}
-				availProxies := 0
-				if cfg.ProxyPool != nil {
-					availProxies = cfg.ProxyPool.AvailableCount()
-				}
 				cfg.OnProgress(ProgressSnapshot{
 					FileName:           filepath.Base(destPath),
 					FileSize:           fileSize,
@@ -485,8 +425,6 @@ func DownloadFile(
 					SpeedBps:           emaSpeed,
 					ActiveWorkers:      int(coord.activeWorkers.Load()),
 					TotalWorkers:       int(coord.totalWorkers.Load()),
-					UsingProxy:         coord.usingProxy.Load(),
-					ProxyAvailCount:    availProxies,
 					InQuotaWait:        coord.inQuotaWait.Load() > 0,
 					QuotaWaitRemaining: time.Duration(coord.quotaRemSecs.Load()) * time.Second,
 					Stage:              stage,
@@ -588,8 +526,6 @@ func DownloadFile(
 }
 
 func (c *coordinator) runWorker(ctx context.Context) {
-	var currentProxy *proxy.Entry
-	excluded := make(map[string]struct{})
 	errCount := 0
 	buf := make([]byte, 64*1024)
 
@@ -611,25 +547,6 @@ func (c *coordinator) runWorker(ctx context.Context) {
 				return
 			}
 
-			// Decide direct vs proxy routing.
-			useProxy := c.cfg.ProxyPool != nil && c.cfg.ProxyMode != proxy.ModeDirect &&
-				(c.cfg.ProxyMode == proxy.ModeForce || currentProxy != nil || c.in509Window())
-
-			if useProxy && currentProxy == nil {
-				if p, picked := c.cfg.ProxyPool.Pick(excluded); picked {
-					currentProxy = &p
-					c.usingProxy.Store(true)
-					c.turboOnce.Do(func() {
-						if c.spawnFn != nil {
-							c.spawnFn()
-						}
-					})
-				}
-			}
-			if !useProxy && currentProxy != nil {
-				currentProxy = nil
-			}
-
 			dlURL := c.urlMgr.get()
 			if dlURL == "" {
 				var rErr error
@@ -643,14 +560,9 @@ func (c *coordinator) runWorker(ctx context.Context) {
 			}
 
 			chunkURL := buildChunkURL(dlURL, c.partSize(), chunk.Offset, chunk.Size)
-			status, fetchErr := c.fetchAndWriteChunk(ctx, chunk, chunkURL, currentProxy, buf)
+			status, fetchErr := c.fetchAndWriteChunk(ctx, chunk, chunkURL, buf)
 			if fetchErr == nil {
-				// Success!
 				errCount = 0
-				clear(excluded)
-				if currentProxy != nil {
-					c.clear509Window()
-				}
 				c.activeWorkers.Add(-1)
 				c.queue.complete()
 				break
@@ -671,60 +583,27 @@ func (c *coordinator) runWorker(ctx context.Context) {
 						c.queue.requeue(chunk)
 						return
 					}
-					_ = c.sleepBackoff(ctx, errCount, false)
+					c.sleepBackoff(ctx, errCount, false)
 				}
 				continue
 			}
 
 			if status == 509 {
-				c.stamp509()
 				c.maybeRunQuotaCmd(ctx)
-				if currentProxy != nil && c.cfg.ProxyPool != nil {
-					c.cfg.ProxyPool.ReportFailure(currentProxy.ID, "HTTP 509", true)
-					excluded[currentProxy.ID] = struct{}{}
-					currentProxy = nil
+				if c.cfg.PauseOnQuota {
+					c.setFatal(ErrQuotaReached)
+					c.activeWorkers.Add(-1)
+					c.queue.requeue(chunk)
+					return
 				}
-				if c.cfg.ProxyPool != nil && c.cfg.ProxyMode != proxy.ModeDirect {
-					if p, picked := c.cfg.ProxyPool.Pick(excluded); picked {
-						currentProxy = &p
-						c.usingProxy.Store(true)
-						c.turboOnce.Do(func() {
-							if c.spawnFn != nil {
-								c.spawnFn()
-							}
-						})
-						continue
-					}
-					// Exhausted excluded list for this worker; clear so next cycle re-evaluates pool.
-					clear(excluded)
-					c.usingProxy.Store(false)
-				}
-				// No proxy available: IP-aware exponential backoff.
 				errCount++
-				if brokeIP := c.sleepBackoff(ctx, errCount, true); brokeIP {
-					errCount = 0
-				}
+				c.sleepBackoff(ctx, errCount, true)
 				continue
-			}
-
-			// Other HTTP or network errors (proxy failure, timeout, 429, 502, etc.)
-			if currentProxy != nil && c.cfg.ProxyPool != nil {
-				isTemp := status == http.StatusTooManyRequests || isTimeoutErr(fetchErr)
-				c.cfg.ProxyPool.ReportFailure(currentProxy.ID, fetchErr.Error(), !isTemp)
-				c.cfg.ProxyPool.EvictTransport(currentProxy.ID)
-				excluded[currentProxy.ID] = struct{}{}
-				currentProxy = nil
-				if p, picked := c.cfg.ProxyPool.Pick(excluded); picked {
-					currentProxy = &p
-					continue
-				}
-				clear(excluded)
-				c.usingProxy.Store(false)
 			}
 
 			errCount++
 			isPermanent4xx := status >= 400 && status < 500 && status != http.StatusTooManyRequests && status != http.StatusForbidden
-			if isPermanent4xx && (c.cfg.ProxyMode == proxy.ModeDirect || errCount >= 2) {
+			if isPermanent4xx && errCount >= 2 {
 				c.setFatal(fmt.Errorf("chunk %d failed with HTTP %d: %w", chunk.Index, status, fetchErr))
 				c.activeWorkers.Add(-1)
 				c.queue.requeue(chunk)
@@ -736,7 +615,7 @@ func (c *coordinator) runWorker(ctx context.Context) {
 				c.queue.requeue(chunk)
 				return
 			}
-			_ = c.sleepBackoff(ctx, errCount, false)
+			c.sleepBackoff(ctx, errCount, false)
 			if errCount >= 3 {
 				// Yield chunk back to queue so another healthy worker can pick it up.
 				retryChunk = true
@@ -766,17 +645,8 @@ func (c *coordinator) fetchAndWriteChunk(
 	ctx context.Context,
 	chunk mcrypto.DownloadChunk,
 	chunkURL string,
-	proxyEntry *proxy.Entry,
 	buf []byte,
 ) (int, error) {
-	httpClient := c.directHTTP
-	if proxyEntry != nil && c.cfg.ProxyPool != nil {
-		httpClient = &http.Client{
-			Transport: c.cfg.ProxyPool.TransportFor(*proxyEntry),
-			Timeout:   c.cfg.HTTPTimeout,
-		}
-	}
-
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, chunkURL, nil)
 	if err != nil {
 		return 0, err
@@ -784,8 +654,7 @@ func (c *coordinator) fetchAndWriteChunk(
 	req.Header.Set("User-Agent", c.cfg.UserAgent)
 	req.Header.Set("Connection", "close")
 
-	start := time.Now()
-	resp, err := httpClient.Do(req)
+	resp, err := c.directHTTP.Do(req)
 	if err != nil {
 		return 0, err
 	}
@@ -913,28 +782,14 @@ func (c *coordinator) fetchAndWriteChunk(
 		c.bytesDone.Add(-totalRead)
 		return http.StatusOK, err
 	}
-
-	if proxyEntry != nil && c.cfg.ProxyPool != nil {
-		c.cfg.ProxyPool.ReportSuccess(proxyEntry.ID, float64(time.Since(start).Milliseconds()))
-	}
 	return http.StatusOK, nil
 }
 
-func (c *coordinator) sleepBackoff(ctx context.Context, attempt int, is509 bool) bool {
+func (c *coordinator) sleepBackoff(ctx context.Context, attempt int, is509 bool) {
 	secs := 1 << min(attempt, 4) // 2..16s (max 16s)
 	if is509 {
 		c.inQuotaWait.Add(1)
 		defer c.inQuotaWait.Add(-1)
-
-		if c.cfg.AutoResumeIP && c.cfg.ProxyPool != nil {
-			c.ipMu.Lock()
-			if c.ipAt509 == "" {
-				if ip, err := c.cfg.ProxyPool.FetchPublicIP(ctx); err == nil {
-					c.ipAt509 = ip
-				}
-			}
-			c.ipMu.Unlock()
-		}
 	}
 
 	wake := c.wakeChan()
@@ -947,40 +802,13 @@ func (c *coordinator) sleepBackoff(ctx context.Context, attempt int, is509 bool)
 		}
 		select {
 		case <-ctx.Done():
-			return false
+			return
 		case <-wake:
-			return true
+			return
 		case <-ticker.C:
-			if is509 && c.cfg.AutoResumeIP && c.cfg.ProxyPool != nil && rem%15 == 0 {
-				c.cfg.ProxyPool.InvalidateIPCache()
-				if nowIP, err := c.cfg.ProxyPool.FetchPublicIP(ctx); err == nil {
-					c.ipMu.Lock()
-					prev := c.ipAt509
-					if prev != "" && nowIP != prev {
-						c.ipAt509 = ""
-						c.ipMu.Unlock()
-						c.clear509Window()
-						c.broadcastWake()
-						return true
-					}
-					c.ipMu.Unlock()
-				}
-			}
 		}
 	}
 	if is509 {
 		c.quotaRemSecs.Store(0)
 	}
-	return false
-}
-
-func isTimeoutErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	var netErr interface{ Timeout() bool }
-	if errors.As(err, &netErr) && netErr.Timeout() {
-		return true
-	}
-	return strings.Contains(strings.ToLower(err.Error()), "timeout")
 }

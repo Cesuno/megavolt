@@ -6,8 +6,8 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,10 +16,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	mcrypto "megavolt/internal/crypto"
-	"megavolt/internal/proxy"
 )
 
 func buildEncryptedFixture(t *testing.T, size int) (plain []byte, ciphertext []byte, keyB64 string) {
@@ -124,84 +122,34 @@ func TestDownloadMultiChunkZeroByteAndVerify(t *testing.T) {
 	}
 }
 
-func TestDownload509SmartProxyFailoverAnd403Refresh(t *testing.T) {
+func TestDownload509PauseOnQuotaAnd403Refresh(t *testing.T) {
 	sz := 4*mcrypto.MiB + 777
-	plain, ct, keyB64 := buildEncryptedFixture(t, sz)
+	_, ct, keyB64 := buildEncryptedFixture(t, sz)
 
-	var direct509s atomic.Int32
-	var proxyHits atomic.Int32
 	var refreshed atomic.Bool
-
 	storage := serveMEGAStorage(t, ct, func(r *http.Request) (int, []byte) {
 		if strings.HasPrefix(r.URL.Path, "/v1/") {
 			return http.StatusForbidden, nil
 		}
-		if r.Header.Get("X-Via-Proxy") == "" {
-			direct509s.Add(1)
-			return 509, nil
-		}
-		return 0, nil
+		return 509, nil
 	})
 	defer storage.Close()
 
-	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		proxyHits.Add(1)
-		targetURL := r.RequestURI
-		if !strings.HasPrefix(targetURL, "http://") {
-			targetURL = storage.URL + r.URL.RequestURI()
-		}
-		req, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, r.Body)
-		if err != nil {
-			w.WriteHeader(http.StatusBadGateway)
-			return
-		}
-		req.Header = r.Header.Clone()
-		req.Header.Set("X-Via-Proxy", "1")
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			w.WriteHeader(http.StatusBadGateway)
-			return
-		}
-		defer resp.Body.Close()
-		w.WriteHeader(resp.StatusCode)
-		_, _ = io.Copy(w, resp.Body)
-	}))
-	defer proxySrv.Close()
-
-	pool, err := proxy.NewPool(context.Background(), proxy.PoolConfig{
-		InlineProxies: []string{strings.TrimPrefix(proxySrv.URL, "http://")},
-		BanDuration:   5 * time.Second,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	dest := filepath.Join(t.TempDir(), "proxied.bin")
-	err = DownloadFile(context.Background(), Config{
-		Workers:      3,
-		TurboWorkers: 6,
+	dest := filepath.Join(t.TempDir(), "quota.bin")
+	err := DownloadFile(context.Background(), Config{
+		Workers:      2,
 		ChunkMiB:     1,
-		ProxyPool:    pool,
-		ProxyMode:    proxy.ModeSmart,
+		PauseOnQuota: true,
 		VerifyMAC:    true,
-		VerifyDisk:   true,
 	}, dest, "https://mega.nz/file/Test#"+keyB64, keyB64, int64(sz), storage.URL+"/v1", func(ctx context.Context) (string, error) {
 		refreshed.Store(true)
 		return storage.URL + "/v2", nil
 	})
-	if err != nil {
-		t.Fatalf("DownloadFile failed: %v", err)
-	}
 	if !refreshed.Load() {
-		t.Fatal("expected 403 to trigger URL refresh")
+		t.Fatal("expected HTTP 403 to trigger URL refresh")
 	}
-	if direct509s.Load() == 0 || proxyHits.Load() == 0 {
-		t.Fatalf("expected 509 and proxy failover, direct509s=%d proxyHits=%d", direct509s.Load(), proxyHits.Load())
-	}
-
-	got, _ := os.ReadFile(dest)
-	if !bytes.Equal(got, plain) {
-		t.Fatal("downloaded bytes mismatch")
+	if !errors.Is(err, ErrQuotaReached) {
+		t.Fatalf("expected ErrQuotaReached on HTTP 509, got %v", err)
 	}
 }
 
