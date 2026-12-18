@@ -1,0 +1,14 @@
+# Compiled binary
+/megavolt
+
+# Nix build symlinks
+result
+result-*
+
+# Download partial & state artifacts
+*.mvpart
+*.mvstate
+*.tmp
+
+# Local download directory
+downloads/
